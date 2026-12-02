@@ -62,8 +62,9 @@ export function importedProjectExportReadiness(state: AppStorageStateV5, yearPla
   return { context, types, rows, readyCount: rows.filter(row => row.ready).length, skippedCount: rows.filter(row => !row.ready).length };
 }
 
-interface ProductionPackageOptions extends Pick<ZipExportOptions, 'format' | 'types' | 'onProgress'> {
+interface ProductionPackageOptions extends Pick<ZipExportOptions, 'format' | 'types' | 'onProgress' | 'suppressRenderWarnings'> {
   scope?: ProductionPackageScope;
+  onZipValidation?: () => void;
   containsSourceIdentity: (zip: Uint8Array, tokens: string[]) => Promise<boolean>;
 }
 
@@ -75,7 +76,8 @@ export async function generateProductionPackage(context: DocumentGenerationConte
   const scope = options.scope ?? 'complete';
   const format = options.format ?? 'both';
   const { types, excludedDocumentTypes } = resolveProductionPackage(context, scope);
-  const result = await generateZipBundle({ types: options.types ?? types, format, documentMode: 'data', onProgress: options.onProgress }, { ...context, skipExportDiagnostics: true });
+  const result = await generateZipBundle({ types: options.types ?? types, format, documentMode: 'data', onProgress: options.onProgress, suppressRenderWarnings: options.suppressRenderWarnings }, { ...context, skipExportDiagnostics: true });
+  options.onZipValidation?.();
   const documents = result.itemResults || [];
   const findings = [...productionZipFindings(result), ...(result.warnings || [])];
   if (!result.zipBlob) throw new ProductionExportError([
@@ -89,7 +91,8 @@ export async function generateProductionPackage(context: DocumentGenerationConte
   } catch (error) {
     throw new ProductionExportError([
       ...findings, productionFinding('ZIP', 'Integritas ZIP', 'BLOCKER_PAKET',
-        'ZIP tidak dapat diverifikasi: ' + (error instanceof Error ? error.message : String(error))),
+        options.suppressRenderWarnings ? 'ZIP tidak dapat diverifikasi.' :
+          'ZIP tidak dapat diverifikasi: ' + (error instanceof Error ? error.message : String(error))),
     ], documents);
   }
   if (containsSourceIdentity) throw new ProductionExportError([

@@ -318,8 +318,14 @@ test('gagal menulis satu format menghasilkan PARTIAL dan tanpa ZIP pesanan', asy
   assert(result.validation.documents.some(item => item.status === 'PARTIAL' && item.reason?.includes('Simulasi')));
 });
 
-test('endpoint internal autentikasi, validasi, dan hanya mengirim ZIP lengkap', async (t) => {
+test('endpoint internal autentikasi, validasi, dan hanya mengirim ZIP lengkap', { timeout: 120_000 }, async (t) => {
   const { app } = await import('../server');
+
+  const events: Array<Record<string, unknown>> = [];
+  const capture = t.mock.method(console, 'info', (line: string) => {
+    if (line.startsWith('{"event":"order.')) events.push(JSON.parse(line));
+  });
+  t.after(() => capture.mock.restore());
   const secret = 'integration-test-token';
   const original = process.env.V22_ORDER_PROCESSOR_TOKEN;
   process.env.V22_ORDER_PROCESSOR_TOKEN = secret;
@@ -338,9 +344,11 @@ test('endpoint internal autentikasi, validasi, dan hanya mengirim ZIP lengkap', 
   assert(address && typeof address !== 'string');
   const endpoint = 'http://127.0.0.1:' + address.port + '/api/internal/administration-orders/process';
   const body = { projectZipBase64: Buffer.from(zip).toString('base64'), customer };
-  const send = (payload: unknown, token?: string) => fetch(endpoint, {
+  const send = (payload: unknown, token?: string, requestId?: string, signal?: AbortSignal) => fetch(endpoint, {
+    signal,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(requestId ? { 'X-Request-ID': requestId } : {}) },
     body: JSON.stringify(payload),
   });
   const expectJsonFailure = async (response: Response, status: number) => {
@@ -349,9 +357,15 @@ test('endpoint internal autentikasi, validasi, dan hanya mengirim ZIP lengkap', 
     assert.equal(response.headers.get('content-disposition'), null);
     const error = await response.json();
     assert.equal(error.success, false);
+    assert.equal(error.requestId, response.headers.get('X-Request-ID'));
+    assert.match(error.code, /^[A-Z_]+$/);
+    assert.equal(error.retryable, false);
     return error;
   };
-  await expectJsonFailure(await send(body), 401);
+  const unauthorized = await expectJsonFailure(await send(body, undefined, 'invalid/id'), 401);
+  assert.match(unauthorized.requestId, /^[0-9a-f]{8}-[0-9a-f-]{27}$/);
+  assert.equal(unauthorized.stage, 'REQUEST_VALIDATION');
+  assert.equal(unauthorized.code, 'INVALID_TOKEN');
   await expectJsonFailure(await send(body, 'wrong-token'), 401);
   await expectJsonFailure(await send({ ...body, packageScope: 'unknown' }, secret), 400);
   await expectJsonFailure(await send({ ...body, projectZipBase64: '!!!' }, secret), 400);
@@ -360,7 +374,8 @@ test('endpoint internal autentikasi, validasi, dan hanya mengirim ZIP lengkap', 
   await expectJsonFailure(await send({ ...body, projectZipBase64: 'A'.repeat(12 * 1024 * 1024) }, secret), 413);
   await expectJsonFailure(await send({ ...body, projectZipBase64: Buffer.alloc(8 * 1024 * 1024 + 1).toString('base64') }, secret), 413);
 
-  const response = await send(body, secret);
+  const response = await send(body, secret, 'zip-success');
+  assert.equal(response.headers.get('X-Request-ID'), 'zip-success');
   assert.equal(response.status, 200, response.ok ? undefined : await response.clone().text());
   assert.equal(response.headers.get('content-type'), 'application/zip');
   assert.match(response.headers.get('content-disposition') || '', /^attachment;.*\.zip/i);
@@ -383,6 +398,79 @@ test('endpoint internal autentikasi, validasi, dan hanya mengirim ZIP lengkap', 
     assert(error.validation.documents.some(item => item.status === 'PARTIAL'));
   } finally {
     rendererFailure.mock.restore();
+  }
+
+  const stages = ['REQUEST_VALIDATION', 'IMPORT', 'IDENTITY_PREPARATION', 'DOCUMENT_GENERATION', 'ZIP_VALIDATION', 'RESPONSE'];
+  for (const stage of stages) {
+    const timing = events.filter(event => event.requestId === 'zip-success' && event.event === 'order.stage' && event.stage === stage);
+    assert.deepEqual(timing.map(event => event.status), ['STARTED', 'COMPLETED']);
+    assert(timing.every(event => typeof event.durationMs === 'number'));
+  }
+  assert(events.some(event => event.requestId === 'zip-success' && event.event === 'order.finished' && event.httpStatus === 200));
+  assert(!events.some(event => event.requestId === 'zip-success' && event.event === 'order.disconnected'));
+
+  const privateFailure = customer.teacher.name + ' ' + secret;
+  const zipFailure = t.mock.method(Blob.prototype, 'arrayBuffer', function (this: Blob) {
+    if (this.type === 'application/zip') throw new Error(privateFailure);
+    return originalArrayBuffer.call(this);
+  });
+  try {
+    const error = await expectJsonFailure(await send(body, secret, 'internal-failure'), 500);
+    assert.equal(error.stage, 'ZIP_VALIDATION');
+    assert.equal(error.code, 'ZIP_VALIDATION_FAILED');
+    assert(!JSON.stringify(error).includes(customer.teacher.name));
+    assert(!JSON.stringify(error).includes(secret));
+  } finally {
+    zipFailure.mock.restore();
+  }
+
+  const abort = new AbortController();
+  let onDisconnect: () => void;
+  let onCompletion: () => void;
+  const disconnected = new Promise<void>(resolve => { onDisconnect = resolve; });
+  const completed = new Promise<void>(resolve => { onCompletion = resolve; });
+  capture.mock.mockImplementation((line: string) => {
+    if (!line.startsWith('{"event":"order.')) return;
+    const event = JSON.parse(line);
+    events.push(event);
+    if (event.requestId !== 'client-disconnect') return;
+    if (event.event === 'order.disconnected') onDisconnect();
+    if (event.event === 'order.processing.finished') onCompletion();
+  });
+  let pdfStarted = false;
+  const waitForDisconnect = t.mock.method(Blob.prototype, 'arrayBuffer', async function (this: Blob) {
+    if (!pdfStarted && this.type === 'application/pdf') {
+      pdfStarted = true;
+      abort.abort();
+      await disconnected;
+    }
+    return originalArrayBuffer.call(this);
+  });
+  try {
+    const [, invalid] = await Promise.all([
+      assert.rejects(send(body, secret, 'client-disconnect', abort.signal), { name: 'AbortError' }),
+      send({ ...body, packageScope: 'invalid' }, secret, 'parallel-validation'),
+    ]);
+    const error = await expectJsonFailure(invalid, 400);
+    assert.equal(error.requestId, 'parallel-validation');
+    assert.equal(error.stage, 'REQUEST_VALIDATION');
+    assert.equal(error.code, 'INVALID_ORDER_INPUT');
+    await completed;
+  } finally {
+    waitForDisconnect.mock.restore();
+  }
+  const lost = events.filter(event => event.requestId === 'client-disconnect');
+  assert.equal(lost.filter(event => event.event === 'order.started').length, 1);
+  assert.equal(lost.filter(event => event.event === 'order.stage' && event.stage === 'IMPORT' && event.status === 'STARTED').length, 1);
+  assert(lost.some(event => event.event === 'order.disconnected' && event.processing && event.requestRead));
+  assert(lost.some(event => event.event === 'order.processing.finished' && event.disconnected && !event.code));
+  assert(lost.some(event => event.event === 'order.stage' && event.code === 'CLIENT_DISCONNECTED'));
+  assert(!lost.some(event => event.event === 'order.finished'));
+  assert.deepEqual(events.filter(event => event.requestId === 'parallel-validation' && event.event === 'order.stage' && event.status === 'STARTED')
+    .map(event => event.stage), ['REQUEST_VALIDATION', 'RESPONSE']);
+  const logs = JSON.stringify(events);
+  for (const sensitive of [secret, customer.teacher.name, customer.school.name, body.projectZipBase64.slice(0, 64)]) {
+    assert(!logs.includes(sensitive));
   }
 });
 

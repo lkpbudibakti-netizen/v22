@@ -1,6 +1,7 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { processAdministrationOrder, type AdministrationOrderInput } from './administrationOrderProcessor';
+import { traceAdministrationOrder, type OrderStage } from './administrationOrderTrace';
 
 type Customer = AdministrationOrderInput['customer'];
 const maxZipBytes = 8 * 1024 * 1024;
@@ -55,58 +56,73 @@ function parseCustomer(value: unknown): Customer {
 }
 
 export function registerAdministrationOrderRoute(app: express.Express) {
-  app.post('/api/internal/administration-orders/process', (req, res, next) => {
-    res.set('Cache-Control', 'no-store');
+  app.post('/api/internal/administration-orders/process', (req, res) => {
+    const suppliedId = req.get('X-Request-ID');
+    const requestId = suppliedId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(suppliedId)
+      ? suppliedId : randomUUID();
+    res.set('X-Request-ID', requestId).set('Cache-Control', 'no-store');
+    const trace = traceAdministrationOrder(req, res, requestId);
+    const fail = (status: number, stage: OrderStage, code: string, message: string,
+      validation?: Extract<Awaited<ReturnType<typeof processAdministrationOrder>>, { success: false }>['validation']) => {
+      trace.respond(code);
+      if (res.destroyed || res.headersSent) return;
+      res.status(status).type('application/json').json({ success: false, requestId, stage, code, message, error: message, retryable: false, validation });
+    };
+    const invalid = (status: number, code: string, message: string) => fail(status, 'REQUEST_VALIDATION', code, message);
+
     const secret = process.env.V22_ORDER_PROCESSOR_TOKEN?.trim();
-    if (!secret) return res.status(503).json({ success: false, error: 'Endpoint pesanan belum dikonfigurasi.' });
+    if (!secret) return invalid(503, 'PROCESSOR_NOT_CONFIGURED', 'Endpoint pesanan belum dikonfigurasi.');
     const token = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') || '')?.[1];
     if (!token || !timingSafeEqual(digest(token), digest(secret))) {
-      return res.set('WWW-Authenticate', 'Bearer').status(401).json({ success: false, error: 'Token tidak valid.' });
+      res.set('WWW-Authenticate', 'Bearer');
+      return invalid(401, 'INVALID_TOKEN', 'Token tidak valid.');
     }
-    if (!req.is('application/json')) {
-      return res.status(415).json({ success: false, error: 'Gunakan Content-Type application/json.' });
-    }
+    if (!req.is('application/json')) return invalid(415, 'UNSUPPORTED_MEDIA_TYPE', 'Gunakan Content-Type application/json.');
+
     json(req, res, (error?: { status?: number }) => {
-      if (!error) return next();
-      const status = error.status === 413 || error.status === 415 ? error.status : 400;
-      res.status(status).json({ success: false, error: status === 413 ? 'Request melebihi batas 12 MiB.' :
-        status === 415 ? 'Encoding atau charset request tidak didukung.' : 'Body JSON tidak valid.' });
+      if (error) {
+        if (error.status === 413) return invalid(413, 'REQUEST_TOO_LARGE', 'Request melebihi batas 12 MiB.');
+        if (error.status === 415) return invalid(415, 'UNSUPPORTED_ENCODING', 'Encoding atau charset request tidak didukung.');
+        return invalid(400, 'INVALID_JSON', 'Body JSON tidak valid.');
+      }
+      void processOrder();
     });
-  }, async (req, res) => {
-    let input: AdministrationOrderInput;
-    try {
-      const body = record(req.body);
-      const encoded = body.projectZipBase64;
-      if (typeof encoded !== 'string' || !encoded.length) throw new Error('projectZipBase64 wajib diisi.');
-      if (encoded.length > Math.ceil(maxZipBytes / 3) * 4) {
-        return res.status(413).json({ success: false, error: 'ZIP melebihi batas 8 MiB.' });
+
+    async function processOrder() {
+      let input: AdministrationOrderInput;
+      try {
+        const body = record(req.body);
+        const encoded = body.projectZipBase64;
+        if (typeof encoded !== 'string' || !encoded.length) throw new Error('projectZipBase64 wajib diisi.');
+        if (encoded.length > Math.ceil(maxZipBytes / 3) * 4) {
+          return invalid(413, 'PROJECT_ZIP_TOO_LARGE', 'ZIP melebihi batas 8 MiB.');
+        }
+        const project = Buffer.from(encoded, 'base64');
+        if (project.toString('base64') !== encoded) throw new Error('projectZipBase64 harus berupa Base64 standar.');
+        if (project.length > maxZipBytes) return invalid(413, 'PROJECT_ZIP_TOO_LARGE', 'ZIP melebihi batas 8 MiB.');
+        const packageScope = body.packageScope;
+        if (packageScope !== undefined && packageScope !== 'complete' && packageScope !== 'core') {
+          throw new Error('packageScope harus complete atau core.');
+        }
+        input = { project, customer: parseCustomer(body.customer),
+          packageScope: packageScope === 'core' || packageScope === 'complete' ? packageScope : undefined };
+      } catch (error) {
+        return invalid(400, 'INVALID_ORDER_INPUT', (error as Error).message);
       }
-      const project = Buffer.from(encoded, 'base64');
-      if (project.toString('base64') !== encoded) throw new Error('projectZipBase64 harus berupa Base64 standar.');
-      if (project.length > maxZipBytes) {
-        return res.status(413).json({ success: false, error: 'ZIP melebihi batas 8 MiB.' });
+
+      try {
+        const result = await processAdministrationOrder(input, trace);
+        if (result.success === false) {
+          return fail(result.status, result.stage, result.code, result.message, result.validation);
+        }
+        trace.respond();
+        if (!res.destroyed) res.attachment(result.fileName).type('application/zip').send(Buffer.from(result.zip));
+      } catch {
+        const stage = trace.stage;
+        if (!res.headersSent) res.removeHeader('Content-Disposition');
+        fail(500, stage, stage + '_FAILED', 'V22 gagal menyiapkan respons pesanan.');
+        if (res.headersSent && !res.writableEnded) res.destroy();
       }
-      const packageScope = body.packageScope;
-      if (packageScope !== undefined && packageScope !== 'complete' && packageScope !== 'core') {
-        throw new Error('packageScope harus complete atau core.');
-      }
-      input = { project, customer: parseCustomer(body.customer),
-        packageScope: packageScope === 'core' || packageScope === 'complete' ? packageScope : undefined };
-    } catch (error) {
-      return res.status(400).json({ success: false, error: (error as Error).message });
-    }
-    try {
-      const result = await processAdministrationOrder(input);
-      if (result.success === false) {
-        const invalidProject = result.validation.findings.some(finding => finding.stage === 'IMPORT');
-        return res.status(invalidProject ? 400 : 422).json({
-          success: false, error: invalidProject ? 'ZIP proyek V22 tidak valid.' : 'Paket administrasi tidak dapat diproses.',
-          validation: result.validation,
-        });
-      }
-      return res.attachment(result.fileName).type('application/zip').send(Buffer.from(result.zip));
-    } catch {
-      return res.status(500).json({ success: false, error: 'Pemrosesan pesanan gagal.' });
     }
   });
 }

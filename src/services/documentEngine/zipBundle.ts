@@ -251,6 +251,7 @@ export async function generateZipBundle(
   let targetTypes: DocumentType[];
   let exportFormat: ZipExportFormat = formatParam;
   let onProgress = onProgressParam;
+  let suppressRenderWarnings = false;
   let documentMode = rawContext.documentMode || 'data';
 
   if (!Array.isArray(typesOrOptions) && typeof typesOrOptions === 'object') {
@@ -258,6 +259,7 @@ export async function generateZipBundle(
     exportFormat = opts.format || 'pdf';
     documentMode = opts.documentMode || rawContext.documentMode || 'data';
     onProgress = opts.onProgress || onProgressParam;
+    suppressRenderWarnings = opts.suppressRenderWarnings === true;
     targetTypes = opts.types && opts.types.length > 0 ? opts.types : [];
   } else {
     targetTypes = typesOrOptions as DocumentType[];
@@ -391,8 +393,8 @@ export async function generateZipBundle(
           pdfError = 'File PDF kosong';
         }
       } catch (err: unknown) {
-        console.warn(`[ZIP Engine] Error rendering PDF for ${displayLabel}:`, err);
-        pdfError = err instanceof Error ? err.message : 'Gagal merender PDF';
+        if (!suppressRenderWarnings) console.warn(`[ZIP Engine] Error rendering PDF for ${displayLabel}:`, err);
+        pdfError = !suppressRenderWarnings && err instanceof Error ? err.message : 'Gagal merender PDF';
       }
     }
 
@@ -423,8 +425,8 @@ export async function generateZipBundle(
           docxError = 'File Word (DOCX) kosong';
         }
       } catch (err: unknown) {
-        console.warn(`[ZIP Engine] Error rendering DOCX for ${displayLabel}:`, err);
-        docxError = err instanceof Error ? err.message : 'Gagal merender DOCX';
+        if (!suppressRenderWarnings) console.warn(`[ZIP Engine] Error rendering DOCX for ${displayLabel}:`, err);
+        docxError = !suppressRenderWarnings && err instanceof Error ? err.message : 'Gagal merender DOCX';
       }
     }
 
@@ -543,7 +545,8 @@ export async function generateZipBundle(
 
   } catch (error) {
     if (rawContext.workMode !== 'production') throw error;
-    throw new ProductionExportError([productionFinding('ZIP', zipFileName, 'BLOCKER_PAKET', error instanceof Error ? error.message : String(error))], itemResults);
+    throw new ProductionExportError([productionFinding('ZIP', zipFileName, 'BLOCKER_PAKET', suppressRenderWarnings ? 'Integritas ZIP tidak dapat diverifikasi.' :
+      error instanceof Error ? error.message : String(error))], itemResults);
   }
   const requestedCount = itemResults.length;
   const successCount = itemResults.filter((r) => r.status === 'SUCCESS').length;

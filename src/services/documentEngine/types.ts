@@ -106,6 +106,7 @@ export interface ZipExportOptions {
   documentMode?: DocumentMode;
   types?: DocumentType[];
   folderStructure?: 'standard' | 'flat';
+  suppressRenderWarnings?: boolean;
   onProgress?: (current: number, total: number, docTitle: string) => void;
   existingRecords?: AppDocumentRecord[];
 }

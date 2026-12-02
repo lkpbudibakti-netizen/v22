@@ -10,6 +10,7 @@ import {
   ProductionExportError, productionFinding, type ProductionFinding,
 } from '../src/services/productionValidation';
 import { createInitialStorageV5 } from '../src/services/storageV5';
+import type { OrderProcessingObserver, ProcessingStage } from './administrationOrderTrace';
 
 type CustomerSchool = Pick<SchoolData,
   'name' | 'npsn' | 'address' | 'village' | 'district' | 'regency' | 'province' | 'principalName' | 'principalNip'>;
@@ -34,16 +35,24 @@ interface OrderValidationReport {
 
 export type AdministrationOrderResult =
   | { success: true; zip: Uint8Array; fileName: string; validation: OrderValidationReport }
-  | { success: false; validation: OrderValidationReport };
+  | { success: false; status: 400 | 422 | 500; stage: ProcessingStage; code: string; message: string; validation: OrderValidationReport };
 
-export async function processAdministrationOrder(input: AdministrationOrderInput): Promise<AdministrationOrderResult> {
+export async function processAdministrationOrder(input: AdministrationOrderInput, observer?: OrderProcessingObserver): Promise<AdministrationOrderResult> {
   const validation: OrderValidationReport = { warnings: [], findings: [], documents: [], excludedDocumentTypes: [],
     packageScope: input.packageScope ?? 'complete', exportGenerated: false, exportCompleteForRequestedScope: false, orderFulfillable: false };
-  let stage = 'IMPORT';
+  let stage: ProcessingStage = 'IMPORT';
+  const start = (next: ProcessingStage) => {
+    stage = next;
+    observer?.start(next);
+  };
+  const failure = (status: 400 | 422 | 500, code: string, message: string): AdministrationOrderResult =>
+    ({ success: false, status, stage, code, message, validation });
+  start('IMPORT');
   try {
     const { project, customer } = input;
     const archive = project instanceof Uint8Array || project instanceof ArrayBuffer
       ? await readCompleteProjectZip(project) : validateCompleteProjectArchive(project);
+    start('IDENTITY_PREPARATION');
     const { teacher, school, documentDate } = customer;
     const state = createInitialStorageV5();
     const createdAt = new Date().toISOString();
@@ -68,9 +77,12 @@ export async function processAdministrationOrder(input: AdministrationOrderInput
       mode: 'IDENTITY_ONLY', workMode: 'production', targetProfileId: profileId, targetSchoolId: schoolId, documentDate,
     });
     validation.warnings = prepared.warnings;
-    stage = 'ZIP';
+    start('DOCUMENT_GENERATION');
     const generated = await generateImportedProductionPackage(prepared.state, prepared.yearPlanId, {
       scope: validation.packageScope, containsSourceIdentity: orderZipContainsSourceIdentity,
+      onProgress: observer?.progress,
+      onZipValidation: () => start('ZIP_VALIDATION'),
+      suppressRenderWarnings: Boolean(observer),
     });
     validation.documents = generated.documents;
     validation.findings.push(...generated.findings);
@@ -78,15 +90,27 @@ export async function processAdministrationOrder(input: AdministrationOrderInput
     validation.exportGenerated = generated.exportGenerated;
     validation.exportCompleteForRequestedScope = generated.exportCompleteForRequestedScope;
     validation.orderFulfillable = generated.orderFulfillable;
-    if (!generated.orderFulfillable) return { success: false, validation };
+    if (!generated.orderFulfillable) {
+      return failure(422, 'DOCUMENT_PACKAGE_INCOMPLETE', 'Paket PDF dan DOCX belum lengkap.');
+    }
     return { success: true, fileName: generated.result.zipFileName, zip: generated.zip, validation };
   } catch (error) {
+    const failedStage = stage as ProcessingStage;
     if (error instanceof ProductionExportError) {
       validation.findings.push(...error.findings);
       validation.documents = error.documents;
+      return failure(422, failedStage + '_FAILED', failedStage === 'ZIP_VALIDATION'
+        ? 'ZIP hasil ekspor tidak lolos verifikasi.' : 'Pembuatan dokumen tidak berhasil.');
     }
-    else validation.findings.push(productionFinding(stage, 'Pesanan', 'BLOCKER_PAKET',
-      error instanceof Error ? error.message : 'Pemrosesan pesanan gagal.'));
-    return { success: false, validation };
+    const message = failedStage === 'IMPORT' ? 'ZIP proyek V22 tidak valid.'
+      : failedStage === 'IDENTITY_PREPARATION' ? 'Identitas tujuan tidak dapat disiapkan.'
+      : failedStage === 'ZIP_VALIDATION' ? 'ZIP hasil ekspor tidak dapat diverifikasi.'
+      : 'Pembuatan dokumen tidak berhasil.';
+    const invalidProject = failedStage === 'IMPORT' || failedStage === 'IDENTITY_PREPARATION';
+    const detail = observer && error instanceof SyntaxError ? 'project.json bukan JSON yang valid.'
+      : error instanceof Error ? error.message : message;
+    validation.findings.push(productionFinding(invalidProject ? 'IMPORT' : 'ZIP', 'Pesanan', 'BLOCKER_PAKET',
+      !observer || invalidProject ? detail : message));
+    return failure(invalidProject ? 400 : 500, failedStage + '_FAILED', message);
   }
 }
